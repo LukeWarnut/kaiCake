@@ -59,7 +59,6 @@ void mount_close(Mounted* m) {
     memset(m, 0, sizeof(*m));
 }
 
-static Result first_error(Result a, Result b) { return R_FAILED(a) ? a : b; }
 
 // Deferred operations. Each one opens something into a Mounted.
 typedef struct Op {
@@ -173,8 +172,11 @@ static Result open_program_content(GameCtx* g, u64 program_id, u8 storage, const
     }
     if (!registered && !g->program_registry_denied) {
         log_rc("Register temporary program context (fsp-pr)", reg);
-        oc_log("FS's program registry refused this process. Sections that FS composes from a base and an"
-             " update (update RomFS, update manuals) can only open while that game itself is running.");
+        if (rc_is(reg, 0x615))
+            oc_log("fsp-pr is not a registered service on this firmware (the PC version reached it through"
+                   " FS memory, which homebrew can't do).");
+        oc_log("Without it, FS only composes an update with its base (update RomFS, update manuals) while"
+               " the system has that game's program registered, i.e. while the game is running.");
         g->program_registry_denied = true;
     }
 
@@ -190,7 +192,8 @@ static Result open_program_content(GameCtx* g, u64 program_id, u8 storage, const
         Result un = serviceDispatchIn(pr, 1, owner);
         if (R_FAILED(un)) log_rc("Remove temporary program context", un);
     }
-    if (R_FAILED(rc) && !registered) return first_error(reg, rc);
+    if (R_FAILED(rc))
+        log_rc(manual ? "OpenFileSystemWithPatch" : "OpenDataStorageByProgramId", rc);
     return rc;
 }
 
@@ -838,6 +841,21 @@ static Result open_section(GameCtx* g, const Candidate* c, Section section, Moun
         rc = src->content_type == CT_PROGRAM ? open_update(g, src, src->original, section, out)
                                              : open_dlc_patch(g, src, src->original, out);
         out->composed = true;
+    } else if (c->kind == SEL_UPDATE && src->content_type == CT_PROGRAM && idx != 0 && !g->originals[idx]) {
+        // A program that only the update has, with no base program at its
+        // index to patch. Switch 2 Edition game cards ship the Switch 2 build
+        // this way: the card's application has the Switch 1 program (index 0)
+        // and the update carries the full Switch 2 program (index 1). Open it
+        // like a base program.
+        Source* standalone = keep_source(g, src);
+        if (!standalone) return OC_ERR(OcErr_NoMemory);
+        standalone->selection = SEL_BASE;
+        if (section == SEC_EXEFS) {
+            rc = open_code(g, standalone, out);
+        } else {
+            out->is_storage = true;
+            rc = root_open_storage_by_path(src->path, src->attributes, 1, &out->st);
+        }
     } else if (c->kind == SEL_UPDATE && src->content_type == CT_PROGRAM) {
         src->original = g->originals[idx];
         rc = open_update(g, src, src->original, section, out);
