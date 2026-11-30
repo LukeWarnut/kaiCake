@@ -1,6 +1,6 @@
-# OunceCake NX
+# kaiCake
 
-A port of [OunceCake](https://github.com/misshexa66/OunceCake) that runs on the Switch 2 itself, from hbmenu. It dumps the unencrypted RomFS and ExeFS of your own games, updates and DLC to the SD card. The PC version runs over an RPC connection and serves the files over FTP.
+kaiCake is a port of [OunceCake](https://github.com/misshexa66/OunceCake) that runs on the Switch 2 itself, from hbmenu. It dumps the unencrypted RomFS and ExeFS of your own games, updates and DLC to the SD card. The PC version runs over an RPC connection and serves the files over FTP.
 
 Built with ounce-devkit (libounce + kaiHEN) from devkitPro.
 
@@ -15,10 +15,10 @@ Do NOT share any files you dump with this tool. Use it only with your own games 
 
 ## Usage
 
-1. Copy `OunceCake.nro` to `sdmc:/switch/`.
+1. Copy `kaiCake.nro` to `sdmc:/switch/`.
 2. Start it from hbmenu.
 3. Pick a game with the D-pad and press **A**. Press **B** to cancel a dump.
-4. The files are written to `sdmc:/ouncecake/<title id>/`:
+4. The files are written to `sdmc:/kaicake/<title id>/`:
 
 ```
 base/program/0/romfs/...      base game RomFS (extracted files)
@@ -32,7 +32,7 @@ dlc/<dlc id>/<version>/updates/<version>/program/<n>/romfs/...
 dump-info.txt                 what was dumped, and what failed
 ```
 
-A log is kept at `sdmc:/ouncecake/ouncecake.log`.
+A log is kept at `sdmc:/kaicake/kaicake.log`.
 
 For NSO titles, open the title once before you dump it. Otherwise its license is not ready and the mount fails, as in the PC version.
 

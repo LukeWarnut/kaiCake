@@ -1,4 +1,4 @@
-// OunceCake for Switch 2 homebrew (hbmenu + libounce + kaiHEN).
+// kaiCake: OunceCake for Switch 2 homebrew (hbmenu + libounce + kaiHEN).
 // Port of https://github.com/misshexa66/OunceCake. GPLv2, see LICENSE.
 #pragma once
 
@@ -9,12 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define APP_NAME "OunceCake NX"
+#define APP_NAME "kaiCake"
 #define APP_VERSION "1.0.0"
 
 // Where dumps and the log go on the SD card.
-#define DUMP_ROOT "/ouncecake"
-#define LOG_PATH "sdmc:/ouncecake/ouncecake.log"
+#define DUMP_ROOT "/kaicake"
+#define LOG_PATH "sdmc:/kaicake/kaicake.log"
 
 // Our own result module, for errors that are not from a system service.
 #define OC_MODULE 499

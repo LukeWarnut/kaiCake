@@ -1,4 +1,4 @@
-// OunceCake NX: dumps unencrypted RomFS/ExeFS of your own Switch 2 games,
+// kaiCake: dumps unencrypted RomFS/ExeFS of your own Switch 2 games,
 // updates and DLC to the SD card. Runs from hbmenu on kaiHEN.
 #include "common.h"
 #include "content.h"
@@ -62,7 +62,7 @@ int main(int argc, char* argv[]) {
     Result rc = services_init();
     if (R_FAILED(rc)) {
         log_rc("Start-up", rc);
-        oc_log("OunceCake NX needs kaiHEN and must be started from hbmenu. Press + to exit.");
+        oc_log("kaiCake needs kaiHEN and must be started from hbmenu. Press + to exit.");
         wait_for_button(HidNpadButton_Plus);
         services_exit();
         log_exit();

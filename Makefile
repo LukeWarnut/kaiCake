@@ -15,13 +15,13 @@ include $(DEVKITPRO)/libounce/switch2_rules
 # BUILD is the directory where object files & intermediate files will be placed
 # SOURCES is a list of directories containing source code
 #---------------------------------------------------------------------------------
-TARGET		:=	OunceCake
+TARGET		:=	kaiCake
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
 INCLUDES	:=	include
 
-APP_TITLE	:=	OunceCake NX
+APP_TITLE	:=	kaiCake
 APP_AUTHOR	:=	misshexa66 (OunceCake), hbmenu port
 APP_VERSION	:=	1.0.0
 
