@@ -3,3 +3,4 @@ build/
 *.nacp
 *.map
 .DS_Store
+*.nro
