@@ -62,7 +62,7 @@ typedef struct {
     GameCtx g;
     Dumper* d;
     char root[64];
-    Records bases, updates, dlc, patches;
+    GameParts p;
     u32 opened, failed, absent;
     bool update_program_ok[256][7];
     Missing missing[32];
@@ -83,8 +83,9 @@ static bool is_cancel(Result rc) { return R_MODULE(rc) == OC_MODULE && R_DESCRIP
 
 // Opens one section from the first candidate that works and writes it out.
 // *used_storage gets the storage it came from (0 when nothing opened).
-static Result mount_view(Job* j, const char* prefix, Section section, const Candidates* cands, bool allow_absent,
+static Result mount_view(void* ctx, const char* prefix, Section section, const Candidates* cands, bool allow_absent,
                          u8* used_storage) {
+    Job* j = ctx;
     const char* name = g_section_names[section];
     *used_storage = 0;
     if (ui_poll_cancel()) return OC_ERR(OcErr_Cancelled);
@@ -192,9 +193,16 @@ static const Section* sections_for(u8 type, int* n) {
     return NULL;
 }
 
-// Opens every content of a package (one or more records of the same
-// package on different storages).
-static Result mount_package(Job* j, const char* prefix, const Candidates* in) {
+// Called for each section of each content of a package. prefix is the
+// content's folder ("/base/program/0"). When the section opened, the callee
+// sets *used_storage to its storage, and the later sections of that content
+// keep to the same storage.
+typedef Result (*SectionFn)(void* ctx, const char* prefix, Section section, const Candidates* cands,
+                            bool allow_absent, u8* used_storage);
+
+// Visits every section of every content of a package (one or more records
+// of the same package on different storages).
+static Result for_each_section(const char* prefix, const Candidates* in, SectionFn fn, void* ctx) {
     typedef struct { u8 index, type; Candidates c; } ContentGroup;
     ContentGroup groups[64];
     size_t ngroups = 0;
@@ -239,7 +247,7 @@ static Result mount_package(Job* j, const char* prefix, const Candidates* in) {
         const Section* secs = sections_for(g->type, &nsec);
         for (int s = 0; s < nsec && R_SUCCEEDED(rc); s++) {
             u8 used = 0;
-            rc = mount_view(j, path, secs[s], &g->c,
+            rc = fn(ctx, path, secs[s], &g->c,
                             g->type == CT_PROGRAM && (secs[s] == SEC_ROMFS || secs[s] == SEC_LOGO), &used);
             if (used) {
                 // Keep the other sections on the same storage.
@@ -254,44 +262,152 @@ static Result mount_package(Job* j, const char* prefix, const Candidates* in) {
     return rc;
 }
 
-static Result dump_parts(Job* j) {
+enum { WALK_BASE = 1, WALK_UPDATES = 2, WALK_DLC = 4, WALK_DLC_UPDATES = 8, WALK_ALL = 15 };
+
+typedef struct {
+    // Called once per package, with one candidate per storage it is on.
+    Result (*package)(void* ctx, const char* prefix, const Candidates* c);
+    // A DLC update whose original DLC is not installed (may be NULL).
+    void (*orphan)(void* ctx, const Record* patch);
+    void* ctx;
+} Walker;
+
+// Visits the packages of a game, in dump order.
+static Result walk_packages(const GameParts* p, int what, const Walker* w) {
     Group* groups;
     size_t n;
-    Result rc;
+    Result rc = 0;
 
     // Base game
-    n = make_groups(&j->bases, &groups);
-    if (!n) {
-        free_groups(groups, n);
-        oc_log("No installed base content was found");
-        return OC_ERR(OcErr_NotFound);
-    }
-    {
+    if (what & WALK_BASE) {
+        n = make_groups(&p->bases, &groups);
+        if (!n) {
+            free_groups(groups, n);
+            oc_log("No installed base content was found");
+            return OC_ERR(OcErr_NotFound);
+        }
         Candidates c = {0};
         for (size_t i = 0; i < groups[0].n; i++) {
             const Candidate cand = { groups[0].v[i]->storage, SEL_BASE, groups[0].v[i], NULL, {{0}} };
             cands_push(&c, &cand);
         }
-        rc = mount_package(j, "/base", &c);
+        rc = w->package(w->ctx, "/base", &c);
         free(c.v);
+        free_groups(groups, n);
+        if (R_FAILED(rc)) return rc;
     }
-    free_groups(groups, n);
-    if (R_FAILED(rc)) return rc;
 
     // Updates
-    n = make_groups(&j->updates, &groups);
-    for (size_t gi = 0; gi < n && R_SUCCEEDED(rc); gi++) {
-        Candidates c = {0};
-        for (size_t i = 0; i < groups[gi].n; i++) {
-            const Candidate cand = { groups[gi].v[i]->storage, SEL_UPDATE, groups[gi].v[i], NULL, {{0}} };
-            cands_push(&c, &cand);
+    if (what & WALK_UPDATES) {
+        n = make_groups(&p->updates, &groups);
+        for (size_t gi = 0; gi < n && R_SUCCEEDED(rc); gi++) {
+            Candidates c = {0};
+            for (size_t i = 0; i < groups[gi].n; i++) {
+                const Candidate cand = { groups[gi].v[i]->storage, SEL_UPDATE, groups[gi].v[i], NULL, {{0}} };
+                cands_push(&c, &cand);
+            }
+            char prefix[64];
+            snprintf(prefix, sizeof(prefix), "/updates/%u", groups[gi].v[0]->version);
+            rc = w->package(w->ctx, prefix, &c);
+            free(c.v);
         }
-        char prefix[64];
-        snprintf(prefix, sizeof(prefix), "/updates/%u", groups[gi].v[0]->version);
-        rc = mount_package(j, prefix, &c);
-        free(c.v);
+        free_groups(groups, n);
+        if (R_FAILED(rc)) return rc;
     }
-    free_groups(groups, n);
+
+    // DLC
+    if (what & WALK_DLC) {
+        n = make_groups(&p->dlc, &groups);
+        for (size_t gi = 0; gi < n && R_SUCCEEDED(rc); gi++) {
+            Candidates c = {0};
+            for (size_t i = 0; i < groups[gi].n; i++) {
+                const Candidate cand = { groups[gi].v[i]->storage, SEL_DLC, groups[gi].v[i], NULL, {{0}} };
+                cands_push(&c, &cand);
+            }
+            char prefix[96];
+            snprintf(prefix, sizeof(prefix), "/dlc/%016lX/%u/base", groups[gi].v[0]->title, groups[gi].v[0]->version);
+            rc = w->package(w->ctx, prefix, &c);
+            free(c.v);
+        }
+        free_groups(groups, n);
+        if (R_FAILED(rc)) return rc;
+    }
+
+    // DLC updates
+    if (what & WALK_DLC_UPDATES) {
+        n = make_groups(&p->patches, &groups);
+        for (size_t gi = 0; gi < n && R_SUCCEEDED(rc); gi++) {
+            const Record* patch = groups[gi].v[0];
+            // DLC records this update applies to
+            const Record** picked = calloc(p->dlc.n ? p->dlc.n : 1, sizeof(Record*));
+            size_t npicked = 0;
+            for (size_t i = 0; picked && i < p->dlc.n; i++) {
+                const Record* r = &p->dlc.v[i];
+                if (r->title == patch->data_title && (!r->data_patch_title || r->data_patch_title == patch->title))
+                    picked[npicked++] = r;
+            }
+            if (!npicked) {
+                oc_log("No original DLC found for DLC update %016lX", patch->title);
+                if (w->orphan) w->orphan(w->ctx, patch);
+                free(picked);
+                continue;
+            }
+            // Group the originals by version too.
+            for (size_t a = 0; a < npicked && R_SUCCEEDED(rc); a++) {
+                bool seen = false;
+                for (size_t b = 0; b < a; b++) seen |= picked[b]->version == picked[a]->version;
+                if (seen) continue;
+                Candidates c = {0};
+                for (size_t i = 0; i < groups[gi].n; i++)
+                    for (size_t b = 0; b < npicked; b++) {
+                        if (picked[b]->version != picked[a]->version) continue;
+                        const Candidate cand = { groups[gi].v[i]->storage, SEL_DATAPATCH, groups[gi].v[i], picked[b], {{0}} };
+                        cands_push(&c, &cand);
+                    }
+                char prefix[128];
+                snprintf(prefix, sizeof(prefix), "/dlc/%016lX/%u/updates/%u", picked[a]->title, picked[a]->version, patch->version);
+                rc = w->package(w->ctx, prefix, &c);
+                free(c.v);
+            }
+            free(picked);
+        }
+        free_groups(groups, n);
+    }
+    return rc;
+}
+
+static Result discover_parts(u64 title, GameParts* p) {
+    Result rc;
+    if (R_FAILED(rc = discover_installed(title, META_APPLICATION, true, &p->bases)) ||
+        R_FAILED(rc = discover_installed(title, META_PATCH, true, &p->updates)) ||
+        R_FAILED(rc = discover_installed(title, META_ADDON, true, &p->dlc)) ||
+        R_FAILED(rc = discover_installed(title, META_DATAPATCH, true, &p->patches)))
+        return rc;
+    oc_log("Found %zu base, %zu update, %zu DLC and %zu DLC update package(s).",
+         p->bases.n, p->updates.n, p->dlc.n, p->patches.n);
+    return 0;
+}
+
+static void free_parts(GameParts* p) {
+    records_free(&p->bases);
+    records_free(&p->updates);
+    records_free(&p->dlc);
+    records_free(&p->patches);
+}
+
+static Result dump_package(void* ctx, const char* prefix, const Candidates* c) {
+    return for_each_section(prefix, c, mount_view, ctx);
+}
+
+static void dump_orphan(void* ctx, const Record* patch) {
+    Job* j = ctx;
+    report(j, "FAILED  DLC update %016lX  (original DLC is not installed)\n", patch->title);
+    j->failed++;
+}
+
+static Result dump_parts(Job* j) {
+    const Walker w = { dump_package, dump_orphan, j };
+    Result rc = walk_packages(&j->p, WALK_BASE | WALK_UPDATES, &w);
     if (R_FAILED(rc)) return rc;
 
     // Base sections that only open through an update
@@ -307,62 +423,7 @@ static Result dump_parts(Job* j) {
         }
     }
 
-    // DLC
-    n = make_groups(&j->dlc, &groups);
-    for (size_t gi = 0; gi < n && R_SUCCEEDED(rc); gi++) {
-        Candidates c = {0};
-        for (size_t i = 0; i < groups[gi].n; i++) {
-            const Candidate cand = { groups[gi].v[i]->storage, SEL_DLC, groups[gi].v[i], NULL, {{0}} };
-            cands_push(&c, &cand);
-        }
-        char prefix[96];
-        snprintf(prefix, sizeof(prefix), "/dlc/%016lX/%u/base", groups[gi].v[0]->title, groups[gi].v[0]->version);
-        rc = mount_package(j, prefix, &c);
-        free(c.v);
-    }
-    free_groups(groups, n);
-    if (R_FAILED(rc)) return rc;
-
-    // DLC updates
-    n = make_groups(&j->patches, &groups);
-    for (size_t gi = 0; gi < n && R_SUCCEEDED(rc); gi++) {
-        const Record* patch = groups[gi].v[0];
-        // DLC records this update applies to
-        const Record** picked = calloc(j->dlc.n ? j->dlc.n : 1, sizeof(Record*));
-        size_t npicked = 0;
-        for (size_t i = 0; picked && i < j->dlc.n; i++) {
-            const Record* r = &j->dlc.v[i];
-            if (r->title == patch->data_title && (!r->data_patch_title || r->data_patch_title == patch->title))
-                picked[npicked++] = r;
-        }
-        if (!npicked) {
-            oc_log("No original DLC found for DLC update %016lX", patch->title);
-            report(j, "FAILED  DLC update %016lX  (original DLC is not installed)\n", patch->title);
-            j->failed++;
-            free(picked);
-            continue;
-        }
-        // Group the originals by version too.
-        for (size_t a = 0; a < npicked && R_SUCCEEDED(rc); a++) {
-            bool seen = false;
-            for (size_t b = 0; b < a; b++) seen |= picked[b]->version == picked[a]->version;
-            if (seen) continue;
-            Candidates c = {0};
-            for (size_t i = 0; i < groups[gi].n; i++)
-                for (size_t b = 0; b < npicked; b++) {
-                    if (picked[b]->version != picked[a]->version) continue;
-                    const Candidate cand = { groups[gi].v[i]->storage, SEL_DATAPATCH, groups[gi].v[i], picked[b], {{0}} };
-                    cands_push(&c, &cand);
-                }
-            char prefix[128];
-            snprintf(prefix, sizeof(prefix), "/dlc/%016lX/%u/updates/%u", picked[a]->title, picked[a]->version, patch->version);
-            rc = mount_package(j, prefix, &c);
-            free(c.v);
-        }
-        free(picked);
-    }
-    free_groups(groups, n);
-    return rc;
+    return walk_packages(&j->p, WALK_DLC | WALK_DLC_UPDATES, &w);
 }
 
 Result dump_game(const Game* game, Dumper* d) {
@@ -375,21 +436,16 @@ Result dump_game(const Game* game, Dumper* d) {
 
     oc_log("Dumping %s [%016lX] to sdmc:%s", game->name[0] ? game->name : "Unknown title", game->title, j->root);
     Result rc;
-    if (R_FAILED(rc = discover_installed(game->title, META_APPLICATION, true, &j->bases)) ||
-        R_FAILED(rc = discover_installed(game->title, META_PATCH, true, &j->updates)) ||
-        R_FAILED(rc = discover_installed(game->title, META_ADDON, true, &j->dlc)) ||
-        R_FAILED(rc = discover_installed(game->title, META_DATAPATCH, true, &j->patches))) {
+    if (R_FAILED(rc = discover_parts(game->title, &j->p))) {
         log_rc("List installed content", rc);
         goto done;
     }
-    oc_log("Found %zu base, %zu update, %zu DLC and %zu DLC update package(s).",
-         j->bases.n, j->updates.n, j->dlc.n, j->patches.n);
 
     if (R_FAILED(rc = dump_mkdirs(d, j->root))) {
         log_rc("Create the dump folder", rc);
         goto done;
     }
-    game_ctx_init(&j->g, game->title, &j->updates);
+    game_ctx_init(&j->g, game->title, &j->p.updates);
     rc = dump_parts(j);
     game_ctx_free(&j->g);
 
@@ -415,10 +471,78 @@ Result dump_game(const Game* game, Dumper* d) {
     }
 
 done:
-    records_free(&j->bases);
-    records_free(&j->updates);
-    records_free(&j->dlc);
-    records_free(&j->patches);
+    free_parts(&j->p);
     free(j);
+    return rc;
+}
+
+// ---------------------------------------------------------------- browsing
+
+static Result tree_section(void* ctx, const char* prefix, Section section, const Candidates* cands, bool allow_absent,
+                           u8* used_storage) {
+    GameTree* t = ctx;
+    *used_storage = 0;
+    if (!cands->n) return 0;
+    if (t->nviews == t->cap) {
+        const size_t cap = t->cap ? t->cap * 2 : 16;
+        GameView* v = realloc(t->views, cap * sizeof(GameView));
+        if (!v) return OC_ERR(OcErr_NoMemory);
+        t->views = v;
+        t->cap = cap;
+    }
+    GameView* v = &t->views[t->nviews];
+    memset(v, 0, sizeof(*v));
+    snprintf(v->path, sizeof(v->path), "%s/%s", prefix, g_section_names[section]);
+    v->section = section;
+    v->allow_absent = allow_absent;
+    if (!(v->cands = malloc(cands->n * sizeof(Candidate)))) return OC_ERR(OcErr_NoMemory);
+    memcpy(v->cands, cands->v, cands->n * sizeof(Candidate));
+    v->ncands = cands->n;
+    t->nviews++;
+    return 0;
+}
+
+static Result tree_package(void* ctx, const char* prefix, const Candidates* c) {
+    return for_each_section(prefix, c, tree_section, ctx);
+}
+
+Result game_tree_open(const Game* game, GameTree** out) {
+    *out = NULL;
+    GameTree* t = calloc(1, sizeof(GameTree));
+    if (!t) return OC_ERR(OcErr_NoMemory);
+    t->title = game->title;
+    snprintf(t->root, sizeof(t->root), DUMP_ROOT "/%016lX", game->title);
+    Result rc = discover_parts(game->title, &t->p);
+    if (R_SUCCEEDED(rc)) {
+        game_ctx_init(&t->g, game->title, &t->p.updates);
+        t->ctx_ready = true;
+        const Walker w = { tree_package, NULL, t };
+        rc = walk_packages(&t->p, WALK_ALL, &w);
+    }
+    if (R_FAILED(rc)) {
+        game_tree_close(t);
+        return rc;
+    }
+    *out = t;
+    return 0;
+}
+
+void game_tree_close(GameTree* t) {
+    if (!t) return;
+    for (size_t i = 0; i < t->nviews; i++) free(t->views[i].cands);
+    free(t->views);
+    if (t->ctx_ready) game_ctx_free(&t->g);
+    free_parts(&t->p);
+    free(t);
+}
+
+Result game_view_open(GameTree* t, const GameView* v, Mounted* m, Source* src) {
+    Result rc = OC_ERR(OcErr_NotFound);
+    for (size_t i = 0; i < v->ncands; i++) {
+        rc = mount_open(&t->g, &v->cands[i], v->section, m, src);
+        if (R_SUCCEEDED(rc)) return 0;
+        if (is_cancel(rc) || ui_poll_cancel()) return OC_ERR(OcErr_Cancelled);
+        if (v->allow_absent && rc_is(rc, RC_PARTITION_NOT_FOUND)) return rc;
+    }
     return rc;
 }

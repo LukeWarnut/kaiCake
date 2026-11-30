@@ -40,6 +40,8 @@ typedef struct {
     char** prepared;
     size_t prepared_n;
     bool program_registry_denied;
+    bool self_logged;
+    bool takeover; // opening an update of the program this process runs as
     bool warned_index_map;
 } GameCtx;
 

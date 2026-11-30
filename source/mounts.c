@@ -143,8 +143,22 @@ static Result fspr_register(Service* pr, u64 pid, u64 program_id, u8 storage,
         .buffers = { { fah, fah_size }, { fac, fac_size } });
 }
 
+// The program ID this process runs as. Under title takeover it is the
+// game's, and FS knows this process as that game.
+static u64 self_program_id(void) {
+    static u64 id;
+    static bool known;
+    if (!known && R_SUCCEEDED(svcGetInfo(&id, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0))) known = true;
+    return known ? id : 0;
+}
+
 // Registers a temporary program context so that FS can find the program by
 // ID, then opens its composed RomFS (or manual) through the FS root.
+// Under title takeover, FS should compose the RomFS for this process the same
+// way it does for the game, with neither fsp-pr nor the FS root. On kaiHEN
+// protocol 7 FS answers 0x1408 (lr DebugProgramNotFound) instead, even with
+// lr's program paths set on every storage, so this is kept only in case a
+// later kaiHEN makes it work.
 static Result open_program_content(GameCtx* g, u64 program_id, u8 storage, const u8* npdm, size_t npdm_size,
                                    bool manual, Mounted* out) {
     const u8 *fah, *fac;
@@ -153,6 +167,17 @@ static Result open_program_content(GameCtx* g, u64 program_id, u8 storage, const
     if (R_FAILED(rc)) {
         oc_log("Could not read the program's access control");
         return rc;
+    }
+
+    if (!manual && g->takeover && self_program_id() == program_id) {
+        out->is_storage = true;
+        rc = fsOpenDataStorageByCurrentProcess(&out->st);
+        if (R_SUCCEEDED(rc)) {
+            oc_log("Opened the update RomFS through this process (title takeover)");
+            return 0;
+        }
+        log_rc("Open the update RomFS through this process (title takeover)", rc);
+        memset(out, 0, sizeof(*out));
     }
 
     Service* pr = NULL;
@@ -458,6 +483,24 @@ static Result with_program_index_map(GameCtx* g, u64 title, u64 runtime, u8 inde
     return op->fn(op, sel, out);
 }
 
+// Whether this process is the game's program under title takeover, and
+// was started with the update being opened.
+static bool is_takeover_of(GameCtx* g, const Source* src) {
+    const u64 self = self_program_id();
+    if (!g->self_logged) {
+        g->self_logged = true;
+        oc_log("kaiCake is running as program %016lX%s", self,
+               self == src->runtime_program_id ? " (title takeover of this game)" : "");
+    }
+    if (self != src->runtime_program_id) return false;
+    for (size_t i = 0; i < g->updates->n; i++)
+        if (g->updates->v[i].version != src->version) {
+            oc_log("More than one update version is installed; not using this process for v%u.", src->version);
+            return false;
+        }
+    return true;
+}
+
 // Points lr at the content we want (as if the game were launching with it),
 // runs op, then puts every location back.
 static Result select_patch(GameCtx* g, u64 title, Source* src, Source* orig, SelOp* op, Mounted* out) {
@@ -541,6 +584,8 @@ static Result select_patch(GameCtx* g, u64 title, Source* src, Source* orig, Sel
         }
     }
 
+    g->takeover = src->selection == SEL_UPDATE && is_takeover_of(g, src);
+
     {
         const PatchSelection sel = { src->runtime_program_id, original_storage, patch.attributes[0], orig };
         rc = src->runtime_program_id == title
@@ -549,6 +594,7 @@ static Result select_patch(GameCtx* g, u64 title, Source* src, Source* orig, Sel
     }
 
 cleanup:
+    g->takeover = false;
     // Undo our redirections: restore normal before debug.
     for (int i = 0; i < npaths; i++) {
         if (!paths[i].changed) continue;

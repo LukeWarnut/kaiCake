@@ -1,6 +1,7 @@
 // kaiCake: dumps unencrypted RomFS/ExeFS of your own Switch 2 games,
 // updates and DLC to the SD card. Runs from hbmenu on kaiHEN.
 #include "common.h"
+#include "browse.h"
 #include "content.h"
 #include "dump.h"
 #include "game.h"
@@ -10,15 +11,6 @@ extern PadState g_pad;
 
 #define LIST_ROWS 34
 
-static void ascii(char* out, size_t size, const char* in) {
-    size_t n = 0;
-    for (; *in && n + 1 < size; in++) {
-        unsigned char c = (unsigned char)*in;
-        if (c < 0x80) out[n++] = (char)c;
-        else if ((c & 0xc0) == 0xc0) out[n++] = '?'; // one ? per UTF-8 character
-    }
-    out[n] = 0;
-}
 
 static void draw_menu(const Game* games, size_t count, size_t cursor, size_t top) {
     printf("\x1b[2J\x1b[1;1H");
@@ -27,7 +19,7 @@ static void draw_menu(const Game* games, size_t count, size_t cursor, size_t top
     printf("--------------------------------------------------------------------------------\n");
     for (size_t i = top; i < count && i < top + LIST_ROWS; i++) {
         char name[48];
-        ascii(name, sizeof(name), games[i].name[0] ? games[i].name : "Unknown title");
+        ascii_text(name, sizeof(name), games[i].name[0] ? games[i].name : "Unknown title");
         char where[32] = "";
         for (u32 s = 0; s < games[i].storage_count; s++) {
             if (s) strcat(where, ", ");
@@ -37,9 +29,52 @@ static void draw_menu(const Game* games, size_t count, size_t cursor, size_t top
     }
     printf("\x1b[%d;1H", LIST_ROWS + 5);
     printf("--------------------------------------------------------------------------------\n");
-    printf("A: dump to sdmc:" DUMP_ROOT "/<title id>   X: refresh   +: exit\n");
+    printf("A: select   X: refresh   +: exit\n");
     printf("For NSO titles, open the title once before dumping it.\n");
     consoleUpdate(NULL);
+}
+
+enum { MODE_EXIT = -2, MODE_NONE = -1, MODE_DUMP_ALL, MODE_BROWSE };
+
+static const char* const g_modes[] = {
+    "Dump everything (base, updates and DLC)",
+    "Browse the files and pick what to dump",
+};
+
+static void draw_modes(const Game* game, int cursor) {
+    char name[64];
+    ascii_text(name, sizeof(name), game->name[0] ? game->name : "Unknown title");
+    printf("\x1b[2J\x1b[1;1H");
+    printf(APP_NAME " " APP_VERSION " - dump your own Switch 2 games to the SD card\n");
+    printf("Do NOT share files you dump. Your own games, your own system.\n");
+    printf("--------------------------------------------------------------------------------\n");
+    printf("%s [%016lX]\n\n", name, game->title);
+    for (int i = 0; i < 2; i++) printf("%s %s\n", i == cursor ? ">" : " ", g_modes[i]);
+    printf("\nFiles are saved to sdmc:" DUMP_ROOT "/%016lX/\n", game->title);
+    printf("\x1b[%d;1H", LIST_ROWS + 5);
+    printf("--------------------------------------------------------------------------------\n");
+    printf("A: select   B: back   +: exit\n");
+    printf("For NSO titles, open the title once before dumping it.\n");
+    consoleUpdate(NULL);
+}
+
+// Asks what to do with a game: a mode, MODE_NONE for back or MODE_EXIT.
+static int pick_mode(const Game* game) {
+    int cursor = 0;
+    draw_modes(game, cursor);
+    while (appletMainLoop()) {
+        padUpdate(&g_pad);
+        const u64 down = padGetButtonsDown(&g_pad);
+        if (down & HidNpadButton_Plus) return MODE_EXIT;
+        if (down & HidNpadButton_B) return MODE_NONE;
+        if (down & HidNpadButton_A) return cursor;
+        if (down & (HidNpadButton_AnyDown | HidNpadButton_AnyUp)) {
+            cursor ^= 1;
+            draw_modes(game, cursor);
+        }
+        consoleUpdate(NULL);
+    }
+    return MODE_EXIT;
 }
 
 static void wait_for_button(u64 mask) {
@@ -123,6 +158,13 @@ int main(int argc, char* argv[]) {
             continue;
         }
         if (down & HidNpadButton_A) {
+            const int mode = pick_mode(&games[cursor]);
+            if (mode == MODE_EXIT) break;
+            if (mode == MODE_BROWSE && browse_game(&games[cursor], &dumper)) break;
+            if (mode != MODE_DUMP_ALL) {
+                draw_menu(games, count, cursor, top);
+                continue;
+            }
             printf("\x1b[2J\x1b[1;1H");
             consoleUpdate(NULL);
             ui_reset_cancel();

@@ -8,7 +8,10 @@ static const u8 g_storages[] = { NcmStorageId_BuiltInUser, NcmStorageId_SdCard, 
 
 const char* storage_name(u8 storage) {
     switch (storage) {
+        case NcmStorageId_None: return "None";
+        case NcmStorageId_Host: return "Host";
         case NcmStorageId_GameCard: return "Game card";
+        case NcmStorageId_BuiltInSystem: return "System";
         case NcmStorageId_BuiltInUser: return "Internal";
         case NcmStorageId_SdCard: return "SD";
     }

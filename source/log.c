@@ -95,6 +95,16 @@ void log_rc(const char* what, Result rc) {
     oc_log("%s: result 0x%x (%s, canonical 0x%x)", what, rc, rc_name(rc), rc_canonical(rc));
 }
 
+void ascii_text(char* out, size_t size, const char* in) {
+    size_t n = 0;
+    for (; *in && n + 1 < size; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c < 0x80) out[n++] = (char)c;
+        else if ((c & 0xc0) == 0xc0) out[n++] = '?'; // one ? per UTF-8 character
+    }
+    out[n] = 0;
+}
+
 void status_line(const char* fmt, ...) {
     char line[256];
     va_list ap;

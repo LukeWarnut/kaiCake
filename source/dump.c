@@ -125,11 +125,6 @@ static Result storage_exact(FsStorage* st, s64 size, s64 off, u64 len, u8* out) 
 }
 
 typedef struct {
-    u32 path; // offset into the name pool
-    u64 offset, size;
-} RomFile;
-
-typedef struct {
     char* v;
     size_t n, cap;
 } Pool;
@@ -163,23 +158,31 @@ static bool name_ok(const char* s, u32 n, bool root) {
 }
 
 static int romfile_cmp(const void* a, const void* b) {
-    const RomFile* x = a;
-    const RomFile* y = b;
+    const RomfsFile* x = a;
+    const RomfsFile* y = b;
     return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+void romfs_index_free(RomfsIndex* x) {
+    free(x->names);
+    free(x->dirs);
+    free(x->files);
+    memset(x, 0, sizeof(*x));
 }
 
 #define CHECK(ok, why) do { if (!(ok)) { oc_log("Invalid RomFS: %s", why); rc = OC_ERR(OcErr_Invalid); goto out; } } while (0)
 
-Result dump_romfs(Dumper* d, FsStorage* st, s64 size, const char* outdir, bool allow_incomplete, bool* requires_update) {
+Result romfs_index_load(FsStorage* st, s64 size, bool allow_incomplete, bool* requires_update, RomfsIndex* x) {
     *requires_update = false;
+    memset(x, 0, sizeof(*x));
     u8 header[0x50];
     u8 *dirs = NULL, *files = NULL, *dir_seen = NULL, *file_seen = NULL;
     Pool pool = {0};
-    RomFile* list = NULL;
+    RomfsFile* list = NULL;
     size_t nlist = 0, caplist = 0;
-    u32* dir_paths = NULL; // pool offsets of directories, in creation order
+    RomfsDir* dir_list = NULL; // directories, in creation order
     size_t ndirs = 0;
-    struct { u32 offset; s64 path; } *stack = NULL;
+    struct { u32 offset; s64 path; s32 index; } *stack = NULL;
     size_t nstack = 0;
     Result rc = 0;
 
@@ -213,11 +216,13 @@ Result dump_romfs(Dumper* d, FsStorage* st, s64 size, const char* outdir, bool a
     size_t capstack = 16;
     CHECK(stack, "out of memory");
     stack[nstack].offset = 0;
+    stack[nstack].index = -1;
     stack[nstack++].path = -1; // the root directory has an empty path
     dir_seen[0] = 1;
 
     while (nstack) {
         const u32 dir = stack[nstack - 1].offset;
+        const s32 dir_index = stack[nstack - 1].index;
         const s64 dir_path = stack[--nstack].path;
         const size_t parent_len = dir_path < 0 ? 0 : strlen(pool.v + dir_path);
 
@@ -243,11 +248,12 @@ Result dump_romfs(Dumper* d, FsStorage* st, s64 size, const char* outdir, bool a
                 stack = s;
             }
             stack[nstack].offset = child;
+            stack[nstack].index = (s32)ndirs;
             stack[nstack++].path = at;
-            u32* dp = realloc(dir_paths, (ndirs + 1) * sizeof(u32));
-            CHECK(dp, "out of memory");
-            dir_paths = dp;
-            dir_paths[ndirs++] = (u32)at;
+            RomfsDir* dl = realloc(dir_list, (ndirs + 1) * sizeof(RomfsDir));
+            CHECK(dl, "out of memory");
+            dir_list = dl;
+            dir_list[ndirs++] = (RomfsDir){ (u32)at, dir_index };
             child = rd32(e + 4);
         }
 
@@ -267,78 +273,27 @@ Result dump_romfs(Dumper* d, FsStorage* st, s64 size, const char* outdir, bool a
             CHECK(at >= 0, "out of memory");
             if (nlist == caplist) {
                 caplist = caplist ? caplist * 2 : 256;
-                RomFile* l = realloc(list, caplist * sizeof(RomFile));
+                RomfsFile* l = realloc(list, caplist * sizeof(RomfsFile));
                 CHECK(l, "out of memory");
                 list = l;
             }
-            list[nlist++] = (RomFile){ (u32)at, off, fsize };
+            list[nlist++] = (RomfsFile){ (u32)at, dir_index, off, fsize };
             file = rd32(e + 4);
         }
     }
 
-    u64 total = 0;
-    for (size_t i = 0; i < nlist; i++) total += list[i].size;
-    oc_log("  %zu files, %zu folders, %.1f MiB", nlist, ndirs, total / (1024.0 * 1024.0));
-
-    if (R_FAILED(rc = dump_mkdirs(d, outdir))) {
-        file_error(d, "Create folder", outdir, rc);
-        goto out;
-    }
-    char path[FS_MAX_PATH];
-    for (size_t i = 0; i < ndirs; i++) {
-        if (!join(path, outdir, pool.v + dir_paths[i])) {
-            file_error(d, "Path too long", pool.v + dir_paths[i], OC_ERR(OcErr_PathTooLong));
-            continue;
-        }
-        Result r = fsFsCreateDirectory(d->sd, path);
-        if (R_FAILED(r) && !rc_is(r, RC_PATH_ALREADY_EXISTS)) file_error(d, "Create folder", path, r);
-    }
-
-    // Read in storage order, so neighbouring small files share one read.
-    qsort(list, nlist, sizeof(RomFile), romfile_cmp);
-    BlockCache cache = { st, size, d->buf, d->buf_size, 0, 0 };
-    for (size_t i = 0; i < nlist; i++) {
-        const RomFile* f = &list[i];
-        if (!join(path, outdir, pool.v + f->path)) {
-            file_error(d, "Path too long", pool.v + f->path, OC_ERR(OcErr_PathTooLong));
-            continue;
-        }
-        FsFile out;
-        Result r = out_open(d, path, f->size, &out);
-        if (R_FAILED(r)) {
-            file_error(d, "Create file", path, r);
-            continue;
-        }
-        u64 done = 0;
-        while (done < f->size) {
-            if (ui_poll_cancel()) {
-                r = OC_ERR(OcErr_Cancelled);
-                break;
-            }
-            const u8* data;
-            size_t got;
-            if (R_FAILED(r = cache_read(&cache, f->offset + done, f->size - done, &data, &got))) break;
-            if (R_FAILED(r = fsFileWrite(&out, done, data, got, FsWriteOption_None))) break;
-            done += got;
-            d->bytes += got;
-            show_progress(d, path, done, f->size, false);
-        }
-        if (R_SUCCEEDED(r)) r = fsFileFlush(&out);
-        fsFileClose(&out);
-        if (R_FAILED(r)) {
-            if (R_MODULE(r) == OC_MODULE && R_DESCRIPTION(r) == OcErr_Cancelled) {
-                rc = r;
-                goto out;
-            }
-            file_error(d, "Copy", path, r);
-            continue;
-        }
-        d->files++;
-    }
+    x->names = pool.v;
+    x->dirs = dir_list;
+    x->ndirs = ndirs;
+    x->files = list;
+    x->nfiles = nlist;
+    pool.v = NULL;
+    dir_list = NULL;
+    list = NULL;
 
 out:
     free(stack);
-    free(dir_paths);
+    free(dir_list);
     free(list);
     free(pool.v);
     free(dirs);
@@ -348,6 +303,109 @@ out:
     return rc;
 }
 #undef CHECK
+
+// Copies one RomFS file to path. Returns the copy's result; a cancel is
+// OcErr_Cancelled.
+static Result copy_romfs_file(Dumper* d, BlockCache* cache, const RomfsFile* f, const char* path) {
+    FsFile out;
+    Result r = out_open(d, path, f->size, &out);
+    if (R_FAILED(r)) return r;
+    u64 done = 0;
+    while (done < f->size) {
+        if (ui_poll_cancel()) {
+            r = OC_ERR(OcErr_Cancelled);
+            break;
+        }
+        const u8* data;
+        size_t got;
+        if (R_FAILED(r = cache_read(cache, f->offset + done, f->size - done, &data, &got))) break;
+        if (R_FAILED(r = fsFileWrite(&out, done, data, got, FsWriteOption_None))) break;
+        done += got;
+        d->bytes += got;
+        show_progress(d, path, done, f->size, false);
+    }
+    if (R_SUCCEEDED(r)) r = fsFileFlush(&out);
+    fsFileClose(&out);
+    return r;
+}
+
+static bool is_cancel(Result rc) { return R_MODULE(rc) == OC_MODULE && R_DESCRIPTION(rc) == OcErr_Cancelled; }
+
+Result dump_romfs(Dumper* d, FsStorage* st, s64 size, const char* outdir, bool allow_incomplete, bool* requires_update) {
+    RomfsIndex x;
+    Result rc = romfs_index_load(st, size, allow_incomplete, requires_update, &x);
+    if (R_FAILED(rc) || *requires_update) return rc;
+
+    u64 total = 0;
+    for (size_t i = 0; i < x.nfiles; i++) total += x.files[i].size;
+    oc_log("  %zu files, %zu folders, %.1f MiB", x.nfiles, x.ndirs, total / (1024.0 * 1024.0));
+
+    if (R_FAILED(rc = dump_mkdirs(d, outdir))) {
+        file_error(d, "Create folder", outdir, rc);
+        goto out;
+    }
+    char path[FS_MAX_PATH];
+    for (size_t i = 0; i < x.ndirs; i++) {
+        const char* rel = x.names + x.dirs[i].path;
+        if (!join(path, outdir, rel)) {
+            file_error(d, "Path too long", rel, OC_ERR(OcErr_PathTooLong));
+            continue;
+        }
+        Result r = fsFsCreateDirectory(d->sd, path);
+        if (R_FAILED(r) && !rc_is(r, RC_PATH_ALREADY_EXISTS)) file_error(d, "Create folder", path, r);
+    }
+
+    // Read in storage order, so neighbouring small files share one read.
+    qsort(x.files, x.nfiles, sizeof(RomfsFile), romfile_cmp);
+    BlockCache cache = { st, size, d->buf, d->buf_size, 0, 0 };
+    for (size_t i = 0; i < x.nfiles; i++) {
+        const RomfsFile* f = &x.files[i];
+        const char* rel = x.names + f->path;
+        if (!join(path, outdir, rel)) {
+            file_error(d, "Path too long", rel, OC_ERR(OcErr_PathTooLong));
+            continue;
+        }
+        Result r = copy_romfs_file(d, &cache, f, path);
+        if (is_cancel(r)) {
+            rc = r;
+            goto out;
+        }
+        if (R_FAILED(r)) {
+            file_error(d, "Copy", path, r);
+            continue;
+        }
+        d->files++;
+    }
+
+out:
+    romfs_index_free(&x);
+    return rc;
+}
+
+// Creates the folders above an absolute SD file path.
+static Result mkdirs_parent(Dumper* d, const char* path) {
+    char dir[FS_MAX_PATH];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char* slash = strrchr(dir, '/');
+    if (!slash || slash == dir) return 0;
+    *slash = 0;
+    return dump_mkdirs(d, dir);
+}
+
+Result dump_romfs_file(Dumper* d, FsStorage* st, s64 size, const RomfsIndex* x, size_t file, const char* outdir,
+                       char* out_path, size_t out_size) {
+    const RomfsFile* f = &x->files[file];
+    char path[FS_MAX_PATH];
+    if (!join(path, outdir, x->names + f->path)) return OC_ERR(OcErr_PathTooLong);
+    if (out_path) snprintf(out_path, out_size, "%s", path);
+    Result rc = mkdirs_parent(d, path);
+    if (R_FAILED(rc)) return rc;
+    BlockCache cache = { st, size, d->buf, d->buf_size, 0, 0 };
+    rc = copy_romfs_file(d, &cache, f, path);
+    if (R_FAILED(rc)) fsFsDeleteFile(d->sd, path); // no partial files
+    else d->files++;
+    return rc;
+}
 
 // ---------------------------------------------------------------- filesystems
 
@@ -461,5 +519,18 @@ Result dump_filesystem(Dumper* d, FsFileSystem* fs, const char* outdir) {
     free(stack);
     free(entries);
     if (R_SUCCEEDED(rc)) oc_log("  %lu files, %.1f MiB", files, bytes / (1024.0 * 1024.0));
+    return rc;
+}
+
+Result dump_fs_file(Dumper* d, FsFileSystem* fs, const char* rel, s64 size, const char* outdir, char* out_path,
+                    size_t out_size) {
+    char path[FS_MAX_PATH];
+    if (!join(path, outdir, rel)) return OC_ERR(OcErr_PathTooLong);
+    if (out_path) snprintf(out_path, out_size, "%s", path);
+    Result rc = mkdirs_parent(d, path);
+    if (R_FAILED(rc)) return rc;
+    rc = copy_file(d, fs, rel, path, size);
+    if (R_FAILED(rc)) fsFsDeleteFile(d->sd, path); // no partial files
+    else d->files++;
     return rc;
 }

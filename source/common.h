@@ -48,6 +48,9 @@ void log_init(void);
 void log_exit(void);
 void oc_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_rc(const char* what, Result rc);
+// Copies UTF-8 text for the console font, which has ASCII only: one ? per
+// other character.
+void ascii_text(char* out, size_t size, const char* in);
 // Single status line that log lines overwrite.
 void status_line(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
